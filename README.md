@@ -19,11 +19,15 @@ with the window closed, using almost no CPU.
 ## Requirements
 
 - Linux with a system tray (KDE, GNOME with the AppIndicator extension, XFCE, Cinnamon etc.)
-- Python 3 with PyQt6 and QtWebEngine. The installer handles this on:
-  - Ubuntu / Debian / Mint
+- Python 3 with PyQt6 and QtWebEngine. The installer handles this on (tested):
+  - Ubuntu 24.04+ / Linux Mint 22+
+  - Debian 12+
   - Arch / Manjaro
   - Fedora
-  - openSUSE
+  - openSUSE Tumbleweed
+
+  Older releases (Ubuntu 22.04, Mint 21, openSUSE Leap 15) do not ship PyQt6-WebEngine
+  in their repositories, so they are not supported.
 
 ## Installation
 

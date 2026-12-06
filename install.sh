@@ -38,7 +38,7 @@ else
         echo "Unknown package manager. Install PyQt6 and PyQt6-WebEngine manually." >&2
         exit 1
     fi
-    have_deps || { echo "PyQt6 WebEngine is still not available to python3." >&2; exit 1; }
+    have_deps || { echo "PyQt6 WebEngine is still not available to python3 (your distro release may be too old; see README)." >&2; exit 1; }
 fi
 
 echo "==> Preparing the notifier (zapp-notify)..."
