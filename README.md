@@ -12,6 +12,7 @@ with the window closed, using almost no CPU.
 - **Opens fast:** the window loads in the background when Zapp starts.
 - **Light:** with notifications linked, WhatsApp stays frozen in the tray (0% CPU).
 - **Notifications with the window closed:** chats muted on your phone stay muted.
+- **Voice and video calls** straight from the window (microphone and camera).
 - **Optional password:** locks the window and hides notification content.
 - **Dark or light theme.**
 - **External links** open in your default browser. **Downloads** go to `~/Downloads`.

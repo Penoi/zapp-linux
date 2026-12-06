@@ -80,6 +80,12 @@ if WEB_MODE:
         + f" --blink-settings=preferredColorScheme={_scheme}"
         " --renderer-process-limit=1 --disable-background-networking"
         " --force-prefers-reduced-motion --autoplay-policy=user-gesture-required"
+        # Voice/video calls: WhatsApp Web refuses to call without SharedArrayBuffer, which
+        # QtWebEngine does not expose on web.whatsapp.com (not cross-origin isolated here).
+        # Only WhatsApp loads in this window; other links open in the system browser.
+        " --enable-features=SharedArrayBuffer"
+        # WebRTC Encoded Transform (end-to-end encrypted media), on by default in Chrome.
+        " --enable-blink-features=RTCRtpScriptTransform"
     ).strip()
 
 from PyQt6.QtCore import QObject, QProcess, QSocketNotifier, Qt, QTimer, QUrl  # noqa: E402
@@ -686,12 +692,13 @@ def web_main():
         def on_permission(self, perm):
             P = QWebEnginePermission.PermissionType
             ok = perm.origin().host() == ALLOWED_HOST and perm.permissionType() in (
-                P.Notifications, P.MediaAudioCapture)
+                P.Notifications, P.MediaAudioCapture, P.MediaVideoCapture, P.MediaAudioVideoCapture)
             perm.grant() if ok else perm.deny()
 
         def on_feature_permission(self, origin, feature):
             F = QWebEnginePage.Feature
-            ok = origin.host() == ALLOWED_HOST and feature in (F.Notifications, F.MediaAudioCapture)
+            ok = origin.host() == ALLOWED_HOST and feature in (
+                F.Notifications, F.MediaAudioCapture, F.MediaVideoCapture, F.MediaAudioVideoCapture)
             policy = (QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if ok
                       else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
             self.page.setFeaturePermission(origin, feature, policy)
