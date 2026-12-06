@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Zapp - WhatsApp leve para Linux com bandeja do sistema (KDE/StatusNotifier).
+
+Três processos:
+  * bandeja  (este arquivo, padrão): ícone, menu, config, notificações. Sem navegador.
+  * janela   (este arquivo, --web): WhatsApp Web no QtWebEngine. Carrega uma vez, escondida,
+              assim que o Zapp inicia; na bandeja fica congelada (0% CPU) e reabre na hora.
+  * zapp-notify (Go/whatsmeow): recebe mensagens e avisa a bandeja, ~25 MB.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+APP = "zapp"
+URL = "https://web.whatsapp.com/"
+ALLOWED_HOST = "web.whatsapp.com"
+FREEZE_DELAY_MS = 60_000  # deixa o WhatsApp sincronizar antes de congelar
+
+HERE = Path(__file__).resolve().parent
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP
+CONF_FILE = CONF_DIR / "config.json"
+NOTIFY_DB = DATA_DIR / "notify.db"
+ICON_FILE = HERE / "zapp.svg"
+NOTIFY_BIN = next((p for p in (HERE / "zapp-notify", HERE / "notify" / "zapp-notify") if p.exists()), None)
+TRAY_SOCK = f"{APP}-{os.getuid()}"
+WEB_SOCK = f"{APP}-web-{os.getuid()}"
+
+DEFAULTS = {"theme": "dark", "pw": None, "notify": False}
+
+
+# ---------------------------------------------------------------- config ----
+def load_conf():
+    try:
+        data = json.loads(CONF_FILE.read_text())
+        return {**DEFAULTS, **{k: data[k] for k in DEFAULTS if k in data}}
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+
+
+def save_conf(conf):
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONF_DIR, 0o700)
+    tmp = CONF_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(conf, f)
+    os.replace(tmp, CONF_FILE)
+
+
+def hash_pw(password, salt=None):
+    salt = salt or os.urandom(16)
+    h = hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 2**20)
+    return {"salt": base64.b64encode(salt).decode(), "hash": base64.b64encode(h).decode()}
+
+
+def check_pw(password, stored):
+    if not stored:
+        return True
+    salt = base64.b64decode(stored["salt"])
+    return hmac.compare_digest(hash_pw(password, salt)["hash"], stored["hash"])
+
+
+CONF = load_conf()
+WEB_MODE = "--web" in sys.argv
+
+if WEB_MODE:
+    # Precisa ser definido antes do Chromium iniciar.
+    _scheme = "0" if CONF["theme"] == "dark" else "1"  # blink: 0 = dark, 1 = light
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
+        os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        + f" --blink-settings=preferredColorScheme={_scheme}"
+        " --renderer-process-limit=1 --disable-background-networking"
+        " --force-prefers-reduced-motion --autoplay-policy=user-gesture-required"
+    ).strip()
+
+from PyQt6.QtCore import QObject, QProcess, QSocketNotifier, Qt, QTimer, QUrl  # noqa: E402
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPalette, QPixmap  # noqa: E402
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
+from PyQt6.QtWidgets import (  # noqa: E402
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QStackedWidget,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+
+def apply_theme(app, theme):
+    app.setStyle("Fusion")
+    p = QPalette()
+    if theme == "dark":
+        bg, base, fg, btn = "#111b21", "#202c33", "#e9edef", "#2a3942"
+    else:
+        bg, base, fg, btn = "#f0f2f5", "#ffffff", "#111b21", "#e9edef"
+    for role, col in (
+        (QPalette.ColorRole.Window, bg), (QPalette.ColorRole.Base, base),
+        (QPalette.ColorRole.AlternateBase, bg), (QPalette.ColorRole.Button, btn),
+        (QPalette.ColorRole.WindowText, fg), (QPalette.ColorRole.Text, fg),
+        (QPalette.ColorRole.ButtonText, fg), (QPalette.ColorRole.ToolTipBase, base),
+        (QPalette.ColorRole.ToolTipText, fg), (QPalette.ColorRole.Highlight, "#00a884"),
+        (QPalette.ColorRole.HighlightedText, "#ffffff"),
+    ):
+        p.setColor(role, QColor(col))
+    app.setPalette(p)
+
+
+def on_signals(app, handler):
+    """SIGTERM/SIGINT/SIGHUP chamam handler() dentro do loop do Qt (sem polling)."""
+    rsock, wsock = socket.socketpair()
+    rsock.setblocking(False)
+    wsock.setblocking(False)
+    signal.set_wakeup_fd(wsock.fileno())
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: QTimer.singleShot(0, handler))
+    sn = QSocketNotifier(rsock.fileno(), QSocketNotifier.Type.Read, app)
+    sn.activated.connect(lambda *_: rsock.recv(64))
+    app._signal_keep = (rsock, wsock, sn)
+
+
+def send(sock_name, msg, timeout=300):
+    """Envia uma linha JSON para outro processo do Zapp. True se alguém ouviu."""
+    s = QLocalSocket()
+    s.connectToServer(sock_name)
+    if not s.waitForConnected(timeout):
+        return False
+    s.write(json.dumps(msg).encode() + b"\n")
+    s.waitForBytesWritten(timeout)
+    s.disconnectFromServer()
+    return True
+
+
+class LineServer(QObject):
+    """Servidor local (só o próprio usuário acessa) que entrega cada linha JSON recebida."""
+
+    def __init__(self, name, on_msg, parent=None):
+        super().__init__(parent)
+        self.on_msg = on_msg
+        self.clients = []
+        QLocalServer.removeServer(name)
+        self.server = QLocalServer(self)
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.server.listen(name)
+        self.server.newConnection.connect(self._accept)
+
+    def _accept(self):
+        while self.server.hasPendingConnections():
+            c = self.server.nextPendingConnection()
+            self.clients.append(c)
+            c.readyRead.connect(lambda c=c: self._read(c))
+            c.disconnected.connect(lambda c=c: (self.clients.remove(c), c.deleteLater()))
+
+    def _read(self, c):
+        while c.canReadLine():
+            try:
+                self.on_msg(json.loads(bytes(c.readLine())))
+            except ValueError:
+                pass
+
+    def close(self):
+        self.server.close()
+
+
+# ================================================================ BANDEJA ===
+class ConfigDialog(QDialog):
+    def __init__(self, tray):
+        super().__init__()
+        self.tray = tray
+        self.setWindowTitle("Zapp - Configurações")
+        form = QFormLayout(self)
+
+        self.theme = QComboBox()
+        self.theme.addItem("Black (escuro)", "dark")
+        self.theme.addItem("White (claro)", "light")
+        self.theme.setCurrentIndex(0 if CONF["theme"] == "dark" else 1)
+        form.addRow("Tema:", self.theme)
+
+        notif_row = QHBoxLayout()
+        self.notif_label = QLabel()
+        self.notif_btn = QPushButton()
+        self.notif_btn.clicked.connect(self.toggle_notify)
+        notif_row.addWidget(self.notif_label, 1)
+        notif_row.addWidget(self.notif_btn)
+        form.addRow("Notificações:", notif_row)
+        self.refresh_notify()
+
+        self.cur, self.new, self.new2 = QLineEdit(), QLineEdit(), QLineEdit()
+        for w in (self.cur, self.new, self.new2):
+            w.setEchoMode(QLineEdit.EchoMode.Password)
+        if CONF["pw"]:
+            form.addRow("Senha atual:", self.cur)
+        self.new.setPlaceholderText("vazio = manter atual" if CONF["pw"] else "opcional")
+        form.addRow("Nova senha:", self.new)
+        form.addRow("Repetir:", self.new2)
+        self.remove = QCheckBox("Remover senha")
+        if CONF["pw"]:
+            form.addRow(self.remove)
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+        self.theme_changed = False
+
+    def refresh_notify(self):
+        if NOTIFY_BIN is None:
+            self.notif_label.setText("zapp-notify não instalado")
+            self.notif_btn.setEnabled(False)
+            self.notif_btn.setText("Conectar")
+        elif CONF["notify"]:
+            self.notif_label.setText("Conectado (WhatsApp congela na bandeja: 0% CPU)")
+            self.notif_btn.setText("Desconectar")
+        else:
+            self.notif_label.setText("Pelo WhatsApp Web (ele não congela na bandeja)")
+            self.notif_btn.setText("Conectar")
+
+    def authorized(self):
+        if CONF["pw"] and not check_pw(self.cur.text(), CONF["pw"]):
+            QMessageBox.warning(self, "Zapp", "Digite a senha atual correta.")
+            return False
+        return True
+
+    def toggle_notify(self):
+        if not self.authorized():
+            return
+        if CONF["notify"]:
+            self.tray.disconnect_notify()
+        else:
+            self.tray.pair_notify(self)
+        self.refresh_notify()
+
+    def save(self):
+        if not self.authorized():
+            return
+        if self.new.text() != self.new2.text():
+            QMessageBox.warning(self, "Zapp", "As senhas não coincidem.")
+            return
+        new_theme = self.theme.currentData()
+        self.theme_changed = new_theme != CONF["theme"]
+        CONF["theme"] = new_theme
+        if self.remove.isChecked():
+            CONF["pw"] = None
+        elif self.new.text():
+            CONF["pw"] = hash_pw(self.new.text())
+        save_conf(CONF)
+        self.accept()
+
+
+class QrDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Zapp - Conectar notificações")
+        lay = QVBoxLayout(self)
+        info = QLabel(
+            "No celular: WhatsApp → Aparelhos conectados → Conectar um aparelho,\n"
+            "e escaneie o código. Ele aparece como \"Zapp (Linux)\".")
+        info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img = QLabel("Gerando código...")
+        self.img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img.setMinimumSize(320, 320)
+        lay.addWidget(info)
+        lay.addWidget(self.img)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def set_qr(self, png_b64):
+        pm = QPixmap()
+        pm.loadFromData(base64.b64decode(png_b64), "PNG")
+        self.img.setPixmap(pm)
+
+
+class Tray(QObject):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.web_visible = False
+        self.web_active = False
+        self.web_proc = None
+        self.reopen_web = False
+        self.pending_show = False
+        self.notifier = None
+        self.notify_ok = False
+        self.qr_dialog = None
+        self.retry = QTimer(self, singleShot=True, interval=30_000)
+        self.retry.timeout.connect(self.start_notify)
+
+        self.server = LineServer(TRAY_SOCK, self.on_msg, self)
+
+        self.tray = QSystemTrayIcon(app.windowIcon(), self)
+        self.tray.setToolTip("Zapp")
+        menu = QMenu()
+        for text, slot in (("Abrir", self.open_web), ("Config", self.open_config), (None, None),
+                           ("Close zapp", self.quit_app)):
+            if text is None:
+                menu.addSeparator()
+                continue
+            act = QAction(text, menu)
+            act.triggered.connect(slot)
+            menu.addAction(act)
+        self.menu = menu
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.on_tray)
+        self.tray.messageClicked.connect(self.open_web)
+        self.tray.show()
+
+        if CONF["notify"] and NOTIFY_BIN:
+            self.start_notify()
+
+    # --- janela do WhatsApp (processo separado)
+    def open_web(self):
+        if send(WEB_SOCK, {"cmd": "show"}):
+            return
+        self.pending_show = True  # mostra assim que a janela avisar que subiu
+        self.start_web()
+
+    def start_web(self):
+        if self.web_proc and self.web_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.web_proc = QProcess(self)
+        self.web_proc.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedChannels)
+        self.web_proc.finished.connect(self.on_web_exit)
+        self.web_proc.start(sys.executable, [str(Path(__file__).resolve()), "--web", "--hidden"])
+
+    def on_web_exit(self):
+        was_visible = self.web_visible
+        self.web_visible = self.web_active = False
+        if self.reopen_web:
+            self.reopen_web = False
+            self.open_web() if was_visible else self.start_web()
+
+    def on_tray(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.web_visible and self.web_active:
+                send(WEB_SOCK, {"cmd": "hide"})
+            else:
+                self.open_web()
+
+    def on_msg(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "show":  # segunda execução do zapp
+            self.open_web()
+        elif cmd == "state":
+            self.web_visible, self.web_active = msg.get("visible", False), msg.get("active", False)
+            if self.pending_show:
+                self.pending_show = False
+                if not self.web_visible:
+                    send(WEB_SOCK, {"cmd": "show"})
+        elif cmd == "notif" and not self.notify_ok:
+            # Notificação da janela; se o zapp-notify estiver conectado ele já avisa (evita duplicar).
+            self.notify(msg.get("title", ""), msg.get("body", ""))
+
+    def notify(self, title, body):
+        if CONF["pw"]:
+            title, body = "Zapp", "Nova mensagem"  # não vaza conteúdo com senha ativa
+        self.tray.showMessage(title or "Zapp", body, self.app.windowIcon(), 6000)
+
+    # --- zapp-notify (Go)
+    def start_notify(self):
+        if self.notifier or not NOTIFY_BIN:
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(DATA_DIR, 0o700)
+        p = QProcess(self)
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        p.setStandardErrorFile(QProcess.nullDevice())
+        p.readyReadStandardOutput.connect(self.on_notify_out)
+        p.finished.connect(self.on_notify_exit)
+        p.start(str(NOTIFY_BIN), ["--db", str(NOTIFY_DB), "run"])
+        self.notifier = p
+
+    def stop_notify(self):
+        p, self.notifier = self.notifier, None
+        self.notify_ok = False
+        if p:
+            p.finished.disconnect()
+            p.closeWriteChannel()  # o zapp-notify sai sozinho quando o stdin fecha
+            if not p.waitForFinished(2000):
+                p.kill()
+                p.waitForFinished(1000)
+
+    def on_notify_out(self):
+        p = self.notifier
+        while p and p.canReadLine():
+            try:
+                ev = json.loads(bytes(p.readLine()))
+            except ValueError:
+                continue
+            t = ev.get("type")
+            if t == "qr" and self.qr_dialog:
+                self.qr_dialog.set_qr(ev["png"])
+            elif t == "qr" and not self.qr_dialog:
+                # Sessão perdida fora da tela de pareamento: não fica esperando QR.
+                self.stop_notify()
+                self.set_notify(False)
+            elif t == "paired":
+                self.set_notify(True)
+                if self.qr_dialog:
+                    self.qr_dialog.accept()
+            elif t == "connected":
+                self.notify_ok = True
+            elif t == "msg" and not self.web_active:
+                self.notify(ev.get("title", ""), ev.get("body", ""))
+
+    def on_notify_exit(self, code, _status):
+        self.notifier = None
+        self.notify_ok = False
+        if code == 4:  # desconectado pelo celular
+            self.set_notify(False)
+            NOTIFY_DB.unlink(missing_ok=True)
+            self.tray.showMessage("Zapp", "Notificações desconectadas pelo celular.",
+                                  self.app.windowIcon(), 6000)
+        elif code == 3 and self.qr_dialog:  # QR expirou
+            self.qr_dialog.reject()
+        elif CONF["notify"] and code != 0:
+            self.retry.start()  # ex.: sem internet ao ligar o PC
+
+    def set_notify(self, on):
+        CONF["notify"] = on
+        save_conf(CONF)
+
+    def pair_notify(self, parent):
+        self.stop_notify()
+        self.qr_dialog = QrDialog(parent)
+        self.start_notify()
+        ok = self.qr_dialog.exec() == QDialog.DialogCode.Accepted
+        self.qr_dialog = None
+        if not ok:
+            self.stop_notify()
+            self.wipe_notify_db()
+            QMessageBox.information(parent, "Zapp", "Conexão cancelada ou código expirado.")
+
+    def disconnect_notify(self):
+        self.stop_notify()
+        if NOTIFY_BIN and NOTIFY_DB.exists():
+            p = QProcess()
+            p.start(str(NOTIFY_BIN), ["--db", str(NOTIFY_DB), "logout"])
+            p.closeWriteChannel()
+            p.waitForFinished(8000)
+        self.wipe_notify_db()
+        self.set_notify(False)
+
+    @staticmethod
+    def wipe_notify_db():
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(NOTIFY_DB) + suffix).unlink(missing_ok=True)
+
+    # --- menu
+    def open_config(self):
+        self.menu.setEnabled(False)
+        try:
+            dlg = ConfigDialog(self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                apply_theme(self.app, CONF["theme"])
+                if dlg.theme_changed and send(WEB_SOCK, {"cmd": "quit"}):
+                    self.reopen_web = True  # recarrega já com o tema novo
+        finally:
+            self.menu.setEnabled(True)
+
+    def quit_app(self):
+        send(WEB_SOCK, {"cmd": "quit"})
+        self.stop_notify()
+        self.tray.hide()
+        self.app.quit()
+
+
+def tray_main():
+    if send(TRAY_SOCK, {"cmd": "show"}):
+        return 0  # já está rodando: só abre a janela
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName(APP)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(QIcon(str(ICON_FILE)) if ICON_FILE.exists() else QIcon.fromTheme("whatsapp"))
+    apply_theme(app, CONF["theme"])
+    tray = Tray(app)
+    on_signals(app, tray.quit_app)
+    # A janela sempre carrega em segundo plano logo de cara: abrir depois é instantâneo.
+    if "--hidden" not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable():
+        QTimer.singleShot(0, tray.open_web)
+    else:
+        QTimer.singleShot(0, tray.start_web)
+    return app.exec()
+
+
+# ================================================================= JANELA ===
+def web_main():
+    from PyQt6.QtWebEngineCore import (
+        QWebEnginePage, QWebEngineProfile, QWebEngineSettings, qWebEngineChromiumVersion,
+    )
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    try:
+        from PyQt6.QtWebEngineCore import QWebEnginePermission  # Qt >= 6.8
+    except ImportError:
+        QWebEnginePermission = None
+
+    class Page(QWebEnginePage):
+        """Só navega dentro do WhatsApp; links externos vão para o navegador do sistema."""
+
+        def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+            if not is_main_frame or url.host() == ALLOWED_HOST or url.scheme() in ("blob", "data", "about"):
+                return True
+            if url.scheme() in ("http", "https", "mailto"):
+                QDesktopServices.openUrl(url)
+            return False
+
+        def createWindow(self, _type):
+            tmp = QWebEnginePage(self.profile(), self)
+            tmp.urlChanged.connect(lambda u: (QDesktopServices.openUrl(u), tmp.deleteLater()))
+            return tmp
+
+    class LockScreen(QWidget):
+        def __init__(self, on_unlock):
+            super().__init__()
+            self.on_unlock = on_unlock
+            self.fails = 0
+            self.blocked_until = 0.0
+            lay = QVBoxLayout(self)
+            lay.addStretch()
+            title = QLabel("Zapp bloqueado")
+            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title.setStyleSheet("font-size: 20px; font-weight: bold;")
+            self.pw = QLineEdit()
+            self.pw.setEchoMode(QLineEdit.EchoMode.Password)
+            self.pw.setPlaceholderText("Senha")
+            self.pw.setFixedWidth(260)
+            self.pw.returnPressed.connect(self.try_unlock)
+            self.msg = QLabel("")
+            self.msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(title)
+            lay.addWidget(self.pw, alignment=Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(self.msg)
+            lay.addStretch()
+
+        def reset(self):
+            self.pw.clear()
+            self.msg.clear()
+            self.pw.setFocus()
+
+        def try_unlock(self):
+            now = time.monotonic()
+            if now < self.blocked_until:
+                self.msg.setText(f"Aguarde {int(self.blocked_until - now) + 1}s")
+                return
+            ok = check_pw(self.pw.text(), load_conf()["pw"])
+            self.pw.clear()
+            if ok:
+                self.fails = 0
+                self.on_unlock()
+            else:
+                self.fails += 1
+                # Atraso crescente contra força bruta: 0, 0, 2, 4, 8 ... até 60s
+                if self.fails >= 3:
+                    self.blocked_until = now + min(60, 2 ** (self.fails - 2))
+                self.msg.setText("Senha incorreta")
+
+    class Window(QMainWindow):
+        def __init__(self, app):
+            super().__init__()
+            self.app = app
+            self.quitting = False
+            self.setWindowTitle("Zapp")
+            self.setWindowIcon(app.windowIcon())
+            self.resize(1100, 750)
+
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(DATA_DIR, 0o700)
+            self.profile = profile = QWebEngineProfile(APP, self)
+            profile.setPersistentStoragePath(str(DATA_DIR / "storage"))
+            profile.setCachePath(str(DATA_DIR / "cache"))
+            profile.setHttpCacheMaximumSize(50 * 2**20)
+            profile.setHttpUserAgent(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{qWebEngineChromiumVersion()} Safari/537.36")
+            profile.downloadRequested.connect(self.on_download)
+            if hasattr(profile, "setNotificationPresenter"):
+                profile.setNotificationPresenter(self.on_notification)
+
+            s = profile.settings()
+            W = QWebEngineSettings.WebAttribute
+            for attr, val in ((W.PluginsEnabled, False), (W.PdfViewerEnabled, False),
+                              (W.LocalContentCanAccessRemoteUrls, False),
+                              (W.LocalContentCanAccessFileUrls, False),
+                              (W.AllowRunningInsecureContent, False),
+                              (W.PlaybackRequiresUserGesture, True)):
+                s.setAttribute(attr, val)
+
+            self.page = Page(profile, self)
+            if QWebEnginePermission is not None:
+                self.page.permissionRequested.connect(self.on_permission)
+            else:
+                self.page.featurePermissionRequested.connect(self.on_feature_permission)
+            self.view = QWebEngineView()
+            self.view.setPage(self.page)
+            self.view.setUrl(QUrl(URL))
+
+            self.lock = LockScreen(self.unlock)
+            self.stack = QStackedWidget()
+            self.stack.addWidget(self.view)
+            self.stack.addWidget(self.lock)
+            self.setCentralWidget(self.stack)
+
+            self.freeze_timer = QTimer(self, singleShot=True, interval=FREEZE_DELAY_MS)
+            self.freeze_timer.timeout.connect(self.freeze)
+            self.server = LineServer(WEB_SOCK, self.on_cmd, self)
+            app.applicationStateChanged.connect(lambda _s: self.report())
+            self.relock()
+
+        def report(self):
+            active = self.isVisible() and self.app.applicationState() == Qt.ApplicationState.ApplicationActive
+            send(TRAY_SOCK, {"cmd": "state", "visible": self.isVisible(), "active": active}, 100)
+
+        def on_cmd(self, msg):
+            cmd = msg.get("cmd")
+            if cmd == "show":
+                self.show_window()
+            elif cmd == "hide":
+                self.close()
+            elif cmd == "quit":
+                self.quit_web()
+
+        def relock(self):
+            CONF.update(load_conf())  # pega senha nova se mudou na config
+            if CONF["pw"]:
+                self.stack.setCurrentWidget(self.lock)
+                self.lock.reset()
+            else:
+                self.stack.setCurrentWidget(self.view)
+
+        def unlock(self):
+            self.stack.setCurrentWidget(self.view)
+            self.view.setFocus()
+
+        def closeEvent(self, event):
+            if self.quitting:
+                event.accept()
+                return
+            event.ignore()
+            self.hide()
+            self.relock()
+            self.report()
+            self.freeze_timer.start()
+
+        def freeze(self):
+            # Congelado não roda JavaScript: só faz sentido se o zapp-notify cuida das notificações.
+            if not self.isVisible() and load_conf()["notify"]:
+                self.page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+
+        def show_window(self):
+            self.freeze_timer.stop()
+            if self.page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
+                self.page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+            if self.isMinimized():
+                self.showNormal()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.report()
+
+        def quit_web(self):
+            self.quitting = True
+            self.server.close()
+            self.hide()
+            self.report()
+            # Página antes do perfil, para o Chromium gravar tudo e sair limpo.
+            self.view.setPage(None)
+            self.page.deleteLater()
+            QTimer.singleShot(0, self.app.quit)
+
+        def on_download(self, item):
+            target = Path.home() / "Downloads"
+            target.mkdir(exist_ok=True)
+            item.setDownloadDirectory(str(target))
+            item.accept()
+
+        def on_notification(self, notif):
+            send(TRAY_SOCK, {"cmd": "notif", "title": notif.title(), "body": notif.message()}, 100)
+            notif.show()
+
+        def on_permission(self, perm):
+            P = QWebEnginePermission.PermissionType
+            ok = perm.origin().host() == ALLOWED_HOST and perm.permissionType() in (
+                P.Notifications, P.MediaAudioCapture)
+            perm.grant() if ok else perm.deny()
+
+        def on_feature_permission(self, origin, feature):
+            F = QWebEnginePage.Feature
+            ok = origin.host() == ALLOWED_HOST and feature in (F.Notifications, F.MediaAudioCapture)
+            policy = (QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if ok
+                      else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
+            self.page.setFeaturePermission(origin, feature, policy)
+
+    if send(WEB_SOCK, {"cmd": "show"}):
+        return 0
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName(APP)
+    app.setQuitOnLastWindowClosed(False)  # esconder != sair; quem decide é quit_web()
+    app.setWindowIcon(QIcon(str(ICON_FILE)) if ICON_FILE.exists() else QIcon.fromTheme("whatsapp"))
+    apply_theme(app, CONF["theme"])
+    win = Window(app)
+    on_signals(app, win.quit_web)
+    # Se a bandeja morrer sem avisar, a janela não fica órfã.
+    tray_pid = os.getppid()
+    orphan = QTimer(app, interval=5000)
+    orphan.timeout.connect(lambda: os.getppid() != tray_pid and win.quit_web())
+    orphan.start()
+    if "--hidden" in sys.argv:
+        win.report()
+        win.freeze_timer.start()
+    else:
+        win.show_window()
+    return app.exec()
+
+
+def main():
+    return web_main() if WEB_MODE else tray_main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

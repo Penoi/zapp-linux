@@ -1,0 +1,12 @@
+# Binário compilado: vai como anexo da Release, não no git
+notify/zapp-notify
+zapp-notify-*
+
+# Dados locais (nunca devem entrar no repositório)
+*.db
+*.db-*
+config.json
+__pycache__/
+*.pyc
+*.tar.gz
+.env
