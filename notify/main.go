@@ -1,10 +1,10 @@
-// zapp-notify: notificador mínimo do WhatsApp (whatsmeow) usado pelo Zapp.
+// zapp-notify: minimal WhatsApp notifier (whatsmeow) used by Zapp.
 //
-// Conecta como "aparelho conectado" e só escuta mensagens recebidas para avisar o Zapp.
-// Não envia mensagens, nem confirmação de leitura, nem presença ("online").
-// Fala com o Zapp por linhas JSON no stdout; encerra quando o stdin fecha (Zapp saiu).
+// Connects as a "linked device" and only listens for incoming messages to notify Zapp.
+// It never sends messages, read receipts or presence ("online").
+// Talks to Zapp through JSON lines on stdout; exits when stdin closes (Zapp quit).
 //
-// Uso: zapp-notify --db ARQUIVO [run|logout]
+// Usage: zapp-notify --db FILE [run|logout]
 package main
 
 import (
@@ -30,7 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Mensagens mais antigas que isso (ex.: chegaram enquanto o PC estava desligado) não notificam.
+// Messages older than this (e.g. received while the PC was off) do not notify.
 const maxAge = 10 * time.Minute
 
 var (
@@ -50,10 +50,10 @@ func fail(err error) {
 }
 
 func main() {
-	dbPath := flag.String("db", "", "arquivo do banco de sessão")
+	dbPath := flag.String("db", "", "session database file")
 	flag.Parse()
 	if *dbPath == "" {
-		fmt.Fprintln(os.Stderr, "uso: zapp-notify --db ARQUIVO [run|logout]")
+		fmt.Fprintln(os.Stderr, "usage: zapp-notify --db FILE [run|logout]")
 		os.Exit(2)
 	}
 	cmd := flag.Arg(0)
@@ -61,7 +61,7 @@ func main() {
 		cmd = "run"
 	}
 
-	// Banco com as chaves de criptografia: só o dono lê.
+	// Database holds the encryption keys: owner-only access.
 	f, err := os.OpenFile(*dbPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		fail(err)
@@ -100,7 +100,7 @@ func main() {
 	n := &notifier{cli: cli, groups: map[types.JID]string{}}
 	cli.AddEventHandler(n.handle)
 
-	// Encerra junto com o Zapp.
+	// Exit together with Zapp.
 	go func() {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		cli.Disconnect()
@@ -121,7 +121,7 @@ func main() {
 				}
 			case "success":
 				emit(map[string]any{"type": "paired"})
-			default: // timeout, erro
+			default: // timeout, error
 				emit(map[string]any{"type": "qr_" + item.Event})
 				os.Exit(3)
 			}
@@ -146,7 +146,7 @@ func (n *notifier) handle(evt any) {
 		emit(map[string]any{"type": "logged_out"})
 		os.Exit(4)
 	case *events.StreamReplaced:
-		emit(map[string]any{"type": "error", "error": "sessão substituída"})
+		emit(map[string]any{"type": "error", "error": "session replaced"})
 		os.Exit(5)
 	case *events.Message:
 		n.onMessage(e)
@@ -160,13 +160,13 @@ func (n *notifier) onMessage(e *events.Message) {
 	}
 	body := describe(e.Message)
 	if body == "" {
-		return // reação, edição, mensagem de protocolo etc.
+		return // reaction, edit, protocol message etc.
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if s, err := n.cli.Store.ChatSettings.GetChatSettings(ctx, info.Chat); err == nil {
 		if s.MutedUntil.After(time.Now()) {
-			return // conversa silenciada no WhatsApp
+			return // chat muted in WhatsApp
 		}
 	}
 	title := n.contactName(ctx, info.Sender, info.PushName)
@@ -197,7 +197,7 @@ func (n *notifier) groupName(ctx context.Context, jid types.JID) string {
 	if ok {
 		return name
 	}
-	name = "Grupo"
+	name = "Group"
 	if g, err := n.cli.GetGroupInfo(ctx, jid); err == nil && g.Name != "" {
 		name = g.Name
 	}
@@ -223,21 +223,21 @@ func describe(m *waE2E.Message) string {
 	case m.GetExtendedTextMessage() != nil:
 		return m.GetExtendedTextMessage().GetText()
 	case m.GetImageMessage() != nil:
-		return withCaption("📷 Foto", m.GetImageMessage().GetCaption())
+		return withCaption("📷 Photo", m.GetImageMessage().GetCaption())
 	case m.GetVideoMessage() != nil:
-		return withCaption("🎥 Vídeo", m.GetVideoMessage().GetCaption())
+		return withCaption("🎥 Video", m.GetVideoMessage().GetCaption())
 	case m.GetAudioMessage() != nil:
-		return "🎤 Áudio"
+		return "🎤 Audio"
 	case m.GetStickerMessage() != nil:
-		return "Figurinha"
+		return "Sticker"
 	case m.GetDocumentMessage() != nil:
 		return "📄 " + m.GetDocumentMessage().GetFileName()
 	case m.GetContactMessage() != nil:
-		return "👤 Contato"
+		return "👤 Contact"
 	case m.GetLocationMessage() != nil, m.GetLiveLocationMessage() != nil:
-		return "📍 Localização"
+		return "📍 Location"
 	case m.GetPollCreationMessage() != nil, m.GetPollCreationMessageV3() != nil:
-		return "📊 Enquete"
+		return "📊 Poll"
 	}
 	return ""
 }

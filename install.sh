@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Instalador do Zapp (Debian/Ubuntu, Arch/Manjaro, Fedora/RHEL, openSUSE).
-# Uso: ./install.sh [--autostart]   (instala só para o seu usuário; sudo apenas para dependências)
+# Zapp installer (Debian/Ubuntu, Arch/Manjaro, Fedora/RHEL, openSUSE).
+# Usage: ./install.sh [--autostart]   (installs for your user only; sudo just for dependencies)
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,12 +8,12 @@ APPDIR="$HOME/.local/share/zapp-app"
 BINDIR="$HOME/.local/bin"
 DESKDIR="$HOME/.local/share/applications"
 ICONDIR="$HOME/.local/share/icons/hicolor/scalable/apps"
-# Binário pré-compilado (x86_64), usado só quando não há Go para compilar do fonte.
+# Prebuilt binary (x86_64), used only when Go is not available to build from source.
 NOTIFY_URL="https://github.com/Penoi/zapp-linux/releases/download/v1.0.0/zapp-notify-linux-x86_64"
-NOTIFY_SHA256="0207ff0315251fdffb621c8d799dbab2d84f21ff4e8455484d21d546dfc2ede7"
+NOTIFY_SHA256="b304a539aff974d743c7d29845ca6d5795c0251bfe81a83611161dc8886c053b"
 
 if [ "$(id -u)" -eq 0 ]; then
-    echo "Rode como seu usuário normal (sem sudo). O script pede sudo só para instalar dependências." >&2
+    echo "Run as your normal user (without sudo). The script asks for sudo only to install dependencies." >&2
     exit 1
 fi
 
@@ -22,9 +22,9 @@ have_deps() {
 }
 
 if have_deps; then
-    echo "==> Dependências já presentes."
+    echo "==> Dependencies already installed."
 else
-    echo "==> Instalando dependências (PyQt6 + QtWebEngine)..."
+    echo "==> Installing dependencies (PyQt6 + QtWebEngine)..."
     if command -v pacman >/dev/null; then
         sudo pacman -S --needed --noconfirm python python-pyqt6 python-pyqt6-webengine
     elif command -v apt-get >/dev/null; then
@@ -35,35 +35,35 @@ else
     elif command -v zypper >/dev/null; then
         sudo zypper --non-interactive install python3 python3-PyQt6 python3-PyQt6-WebEngine
     else
-        echo "Gerenciador de pacotes não reconhecido. Instale PyQt6 e PyQt6-WebEngine manualmente." >&2
+        echo "Unknown package manager. Install PyQt6 and PyQt6-WebEngine manually." >&2
         exit 1
     fi
-    have_deps || { echo "PyQt6 WebEngine não ficou disponível para o python3." >&2; exit 1; }
+    have_deps || { echo "PyQt6 WebEngine is still not available to python3." >&2; exit 1; }
 fi
 
-echo "==> Preparando o notificador (zapp-notify)..."
+echo "==> Preparing the notifier (zapp-notify)..."
 NOTIFY=""
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 if command -v go >/dev/null && (cd "$SRC/notify" && CGO_ENABLED=0 GOTOOLCHAIN=auto \
         go build -trimpath -ldflags="-s -w" -o "$BUILD_DIR/zapp-notify" . ); then
     NOTIFY="$BUILD_DIR/zapp-notify"
-    echo "    compilado a partir do código-fonte."
+    echo "    built from source."
 elif [ "$(uname -m)" = "x86_64" ] && [ -x "$SRC/notify/zapp-notify" ]; then
     NOTIFY="$SRC/notify/zapp-notify"
-    echo "    usando o binário pré-compilado (instale Go >= 1.21 para compilar do fonte)."
+    echo "    using the prebuilt binary (install Go >= 1.21 to build from source)."
 elif [ "$(uname -m)" = "x86_64" ] && command -v curl >/dev/null \
         && curl -fsSL --proto '=https' -o "$BUILD_DIR/zapp-notify" "$NOTIFY_URL" \
         && echo "$NOTIFY_SHA256  $BUILD_DIR/zapp-notify" | sha256sum -c --quiet - ; then
     NOTIFY="$BUILD_DIR/zapp-notify"
-    echo "    baixado da release do GitHub (checksum conferido)."
+    echo "    downloaded from the GitHub release (checksum verified)."
 else
-    echo "    AVISO: sem Go e sem binário para $(uname -m). O Zapp funciona, mas as"
-    echo "    notificações só chegam com a janela do WhatsApp aberta."
+    echo "    WARNING: no Go and no binary for $(uname -m). Zapp works, but"
+    echo "    notifications only arrive while the WhatsApp window is open."
 fi
 
-echo "==> Copiando arquivos..."
-# Fecha o Zapp antigo (só o python rodando exatamente esse arquivo).
+echo "==> Copying files..."
+# Close the old Zapp (only the python process running exactly this file).
 pkill -u "$(id -u)" -f "^[^ ]*python[0-9.]* $APPDIR/zapp\.py( |$)" 2>/dev/null && sleep 2 || true
 install -d -m 700 "$APPDIR"
 install -d "$BINDIR" "$DESKDIR" "$ICONDIR"
@@ -84,7 +84,7 @@ cat > "$DESKDIR/zapp.desktop" <<DESK
 Type=Application
 Name=Zapp
 GenericName=WhatsApp
-Comment=WhatsApp leve com bandeja do sistema
+Comment=Lightweight WhatsApp with a system tray icon
 Exec=$BINDIR/zapp
 Icon=zapp
 Terminal=false
@@ -95,12 +95,12 @@ DESK
 if [ "${1:-}" = "--autostart" ]; then
     install -d "$HOME/.config/autostart"
     sed "s|^Exec=.*|Exec=$BINDIR/zapp --hidden|" "$DESKDIR/zapp.desktop" > "$HOME/.config/autostart/zapp.desktop"
-    echo "==> Autostart ativado (inicia escondido na bandeja)."
+    echo "==> Autostart enabled (starts hidden in the tray)."
 fi
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$DESKDIR" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
-echo "==> Pronto! Abra 'Zapp' no menu de aplicativos ou rode: zapp"
-echo "    Para notificações com o WhatsApp fechado: botão direito na bandeja → Config → Conectar."
-case ":$PATH:" in *":$BINDIR:"*) ;; *) echo "   (obs: $BINDIR não está no seu PATH)";; esac
+echo "==> Done! Open 'Zapp' from the app menu or run: zapp"
+echo "    For notifications with WhatsApp closed: right-click the tray icon → Settings → Connect."
+case ":$PATH:" in *":$BINDIR:"*) ;; *) echo "   (note: $BINDIR is not in your PATH)";; esac
