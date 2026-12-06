@@ -72,6 +72,12 @@ install -m 644 "$SRC/zapp.svg" "$APPDIR/zapp.svg"
 install -m 644 "$SRC/zapp.svg" "$ICONDIR/zapp.svg"
 rm -f "$APPDIR/zapp-notify"
 [ -n "$NOTIFY" ] && install -m 755 "$NOTIFY" "$APPDIR/zapp-notify"
+# Remember where Zapp came from, for the "Check for updates" button in Settings.
+rm -f "$APPDIR/source" "$APPDIR/version"
+if command -v git >/dev/null && git -C "$SRC" rev-parse HEAD >/dev/null 2>&1; then
+    printf '%s\n' "$SRC" > "$APPDIR/source"
+    git -C "$SRC" rev-parse HEAD > "$APPDIR/version"
+fi
 
 cat > "$BINDIR/zapp" <<SH
 #!/bin/sh

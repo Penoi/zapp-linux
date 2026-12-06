@@ -15,6 +15,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -35,6 +36,10 @@ TRAY_SOCK = f"{APP}-{os.getuid()}"
 WEB_SOCK = f"{APP}-web-{os.getuid()}"
 
 DEFAULTS = {"theme": "dark", "pw": None, "notify": False}
+
+# Updates: install.sh records the git clone it ran from (HERE/source) and its commit (HERE/version).
+REPO_URL = "https://github.com/Penoi/zapp-linux.git"
+UPDATE_LOG = DATA_DIR / "update.log"
 
 
 # ---------------------------------------------------------------- config ----
@@ -69,6 +74,59 @@ def check_pw(password, stored):
     return hmac.compare_digest(hash_pw(password, salt)["hash"], stored["hash"])
 
 
+# --------------------------------------------------------------- updates ----
+def git(*args, timeout=60):
+    """Run git without prompts. Returns (ok, output)."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout, env=env)
+    except FileNotFoundError:
+        return False, "git is not installed."
+    except subprocess.TimeoutExpired:
+        return False, "git took too long (no internet?)."
+    return r.returncode == 0, (r.stdout.strip() or r.stderr.strip())
+
+
+def source_dir():
+    """The git clone Zapp was installed from, if it still exists."""
+    try:
+        src = Path((HERE / "source").read_text().strip())
+    except OSError:
+        return None
+    return src if (src / ".git").exists() and (src / "install.sh").exists() else None
+
+
+def installed_version():
+    try:
+        return (HERE / "version").read_text().strip()
+    except OSError:
+        return ""
+
+
+def latest_version():
+    """Commit at the tip of the remote repository. Returns (ok, hash or error)."""
+    src = source_dir()
+    args = ("-C", str(src), "ls-remote", "origin", "HEAD") if src else ("ls-remote", REPO_URL, "HEAD")
+    ok, out = git(*args)
+    if not ok or not out:
+        return False, out or "Could not reach the repository."
+    return True, out.split()[0]
+
+
+def fetch_source():
+    """Bring the clone up to date (or clone it again). Returns (ok, source dir or error)."""
+    src = source_dir()
+    if src:
+        ok, out = git("-C", str(src), "pull", "--ff-only")
+        return (True, src) if ok else (False, out)
+    src = HERE / "src"
+    if (src / ".git").exists():
+        ok, out = git("-C", str(src), "pull", "--ff-only")
+    else:
+        ok, out = git("clone", "--depth", "1", REPO_URL, str(src))
+    return (True, src) if ok else (False, out)
+
+
 CONF = load_conf()
 WEB_MODE = "--web" in sys.argv
 
@@ -92,7 +150,7 @@ from PyQt6.QtCore import QObject, QProcess, QSocketNotifier, Qt, QTimer, QUrl  #
 from PyQt6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPalette, QPixmap  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QStackedWidget,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -196,6 +254,15 @@ class ConfigDialog(QDialog):
         form.addRow("Notifications:", notif_row)
         self.refresh_notify()
 
+        upd_row = QHBoxLayout()
+        ver = installed_version()
+        self.upd_label = QLabel(f"Version {ver[:7]}" if ver else "Version unknown")
+        self.upd_btn = QPushButton("Check for updates")
+        self.upd_btn.clicked.connect(self.check_update)
+        upd_row.addWidget(self.upd_label, 1)
+        upd_row.addWidget(self.upd_btn)
+        form.addRow("Updates:", upd_row)
+
         self.cur, self.new, self.new2 = QLineEdit(), QLineEdit(), QLineEdit()
         for w in (self.cur, self.new, self.new2):
             w.setEchoMode(QLineEdit.EchoMode.Password)
@@ -240,6 +307,44 @@ class ConfigDialog(QDialog):
         else:
             self.tray.pair_notify(self)
         self.refresh_notify()
+
+    def busy(self, text):
+        self.upd_btn.setEnabled(False)
+        self.upd_label.setText(text)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+
+    def idle(self, text):
+        QApplication.restoreOverrideCursor()
+        self.upd_btn.setEnabled(True)
+        self.upd_label.setText(text)
+
+    def check_update(self):
+        self.busy("Checking...")
+        ok, latest = latest_version()
+        current = installed_version()
+        if not ok:
+            self.idle("Check failed")
+            QMessageBox.warning(self, "Zapp", f"Could not check for updates:\n\n{latest}")
+            return
+        if latest == current:
+            self.idle(f"Up to date ({current[:7]})")
+            return
+        self.idle("Update available")
+        answer = QMessageBox.question(
+            self, "Zapp", "A new version of Zapp is available.\n\n"
+            "Update now? Zapp will close and reopen by itself (your WhatsApp session is kept).")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.busy("Downloading...")
+        ok, src = fetch_source()
+        if not ok:
+            self.idle("Update failed")
+            QMessageBox.warning(self, "Zapp", f"Could not download the update:\n\n{src}")
+            return
+        self.idle("Installing...")
+        self.tray.run_update(src)
+        self.reject()
 
     def save(self):
         if not self.authorized():
@@ -469,6 +574,18 @@ class Tray(QObject):
         finally:
             self.menu.setEnabled(True)
 
+    def run_update(self, src):
+        """Run install.sh from the updated clone in a detached shell, quit, and let it reopen Zapp."""
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        script = ('exec >>"$3" 2>&1; echo "== update $(date)"; cd "$1" && ./install.sh; '
+                  'sleep 1; exec "$4" "$2"')
+        ok = QProcess.startDetached("sh", ["-c", script, "sh", str(src), str(HERE / "zapp.py"),
+                                           str(UPDATE_LOG), sys.executable])[0]
+        if not ok:
+            QMessageBox.warning(None, "Zapp", "Could not start the installer.")
+            return
+        QTimer.singleShot(0, self.quit_app)
+
     def quit_app(self):
         send(WEB_SOCK, {"cmd": "quit"})
         self.stop_notify()
@@ -680,9 +797,16 @@ def web_main():
             QTimer.singleShot(0, self.app.quit)
 
         def on_download(self, item):
+            # Ask where to save, starting in ~/Downloads with WhatsApp's file name.
             target = Path.home() / "Downloads"
             target.mkdir(exist_ok=True)
-            item.setDownloadDirectory(str(target))
+            path, _ = QFileDialog.getSaveFileName(self, "Save file", str(target / item.downloadFileName()))
+            if not path:
+                item.cancel()
+                return
+            path = Path(path)
+            item.setDownloadDirectory(str(path.parent))
+            item.setDownloadFileName(path.name)
             item.accept()
 
         def on_notification(self, notif):

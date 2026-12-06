@@ -15,7 +15,8 @@ with the window closed, using almost no CPU.
 - **Voice and video calls** straight from the window (microphone and camera).
 - **Optional password:** locks the window and hides notification content.
 - **Dark or light theme.**
-- **External links** open in your default browser. **Downloads** go to `~/Downloads`.
+- **External links** open in your default browser. **Downloads** ask where to save (starting in `~/Downloads`).
+- **Update button** in Settings: gets the latest version from GitHub and reinstalls itself.
 
 ## Requirements
 
@@ -66,8 +67,19 @@ Right-click the tray icon → **Settings**:
 | Theme         | Dark or light                                                  |
 | Notifications | Links or unlinks message notifications with the window closed  |
 | Password      | Sets, changes or removes the lock password                     |
+| Updates       | Checks GitHub for a new version, installs it and reopens Zapp  |
 
 To quit Zapp completely: right-click the tray icon → **Quit Zapp**.
+
+## Updating
+
+Right-click the tray icon → **Settings** → **Check for updates**. Zapp pulls the latest
+version into the folder you cloned it to (or clones it again if that folder is gone),
+reinstalls itself and reopens. Your WhatsApp session and settings are kept. The installer
+log is in `~/.local/share/zapp/update.log`.
+
+You can also update by hand: `git pull && ./install.sh` in the cloned folder. There is
+no need to uninstall first.
 
 ## Privacy
 
