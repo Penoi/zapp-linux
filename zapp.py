@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP = "zapp"
 URL = "https://web.whatsapp.com/"
@@ -125,6 +126,57 @@ def fetch_source():
     else:
         ok, out = git("clone", "--depth", "1", REPO_URL, str(src))
     return (True, src) if ok else (False, out)
+
+
+# ----------------------------------------------------------------- links ----
+def whatsapp_url(link):
+    """Turn a WhatsApp link (whatsapp://, chat.whatsapp.com, wa.me, api.whatsapp.com) into the
+    matching web.whatsapp.com address, or None if it is not one we can open in WhatsApp Web."""
+    try:
+        u = urlsplit(str(link).strip())
+    except ValueError:
+        return None
+    scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+    q = parse_qs(u.query)
+    parts = [p for p in u.path.split("/") if p]
+
+    def send(phone):
+        params = {"phone": "".join(c for c in phone if c.isdigit())}
+        if q.get("text"):
+            params["text"] = q["text"][0]
+        return f"{URL}send?{urlencode(params)}"
+
+    def invite(code):
+        return f"{URL}accept?{urlencode({'code': code})}" if code.isalnum() else None
+
+    if scheme == "whatsapp":
+        action = host or (parts[0] if parts else "")
+        if action == "chat" and q.get("code"):  # group invite
+            return invite(q["code"][0])
+        if action == "send" and q.get("phone"):
+            return send(q["phone"][0])
+        return URL
+    if scheme not in ("http", "https"):
+        return None
+    if host == ALLOWED_HOST:
+        return u._replace(scheme="https").geturl()
+    if host == "chat.whatsapp.com" and parts:  # group invite: chat.whatsapp.com/CODE (or /invite/CODE)
+        return invite(parts[-1])
+    if host in ("wa.me", "www.wa.me") and len(parts) == 1 and parts[0].isdigit():
+        return send(parts[0])
+    if host in ("api.whatsapp.com", "whatsapp.com", "www.whatsapp.com") and parts[:1] == ["send"]:
+        return send(q["phone"][0]) if q.get("phone") else URL
+    return None
+
+
+def link_from_args(args):
+    """The first WhatsApp link among the command line arguments (the desktop file passes %u)."""
+    for a in args:
+        if not a.startswith("--"):
+            url = whatsapp_url(a)
+            if url:
+                return url
+    return None
 
 
 CONF = load_conf()
@@ -396,6 +448,7 @@ class Tray(QObject):
         self.web_proc = None
         self.reopen_web = False
         self.pending_show = False
+        self.pending_url = None
         self.notifier = None
         self.notify_ok = False
         self.qr_dialog = None
@@ -425,10 +478,12 @@ class Tray(QObject):
             self.start_notify()
 
     # --- WhatsApp window (separate process)
-    def open_web(self):
-        if send(WEB_SOCK, {"cmd": "show"}):
+    def open_web(self, url=None):
+        url = url if isinstance(url, str) else None  # Qt signals may pass other arguments
+        if send(WEB_SOCK, {"cmd": "show", "url": url}):
             return
         self.pending_show = True  # show as soon as the window reports it is up
+        self.pending_url = url or self.pending_url
         self.start_web()
 
     def start_web(self):
@@ -455,14 +510,15 @@ class Tray(QObject):
 
     def on_msg(self, msg):
         cmd = msg.get("cmd")
-        if cmd == "show":  # second launch of zapp
-            self.open_web()
+        if cmd == "show":  # second launch of zapp (maybe with a WhatsApp link)
+            self.open_web(msg.get("url"))
         elif cmd == "state":
             self.web_visible, self.web_active = msg.get("visible", False), msg.get("active", False)
             if self.pending_show:
                 self.pending_show = False
-                if not self.web_visible:
-                    send(WEB_SOCK, {"cmd": "show"})
+                url, self.pending_url = self.pending_url, None
+                if url or not self.web_visible:
+                    send(WEB_SOCK, {"cmd": "show", "url": url})
         elif cmd == "notif" and not self.notify_ok:
             # Notification from the window; if zapp-notify is connected it already notifies (avoid duplicates).
             self.notify(msg.get("title", ""), msg.get("body", ""))
@@ -594,8 +650,9 @@ class Tray(QObject):
 
 
 def tray_main():
-    if send(TRAY_SOCK, {"cmd": "show"}):
-        return 0  # already running: just open the window
+    link = link_from_args(sys.argv[1:])
+    if send(TRAY_SOCK, {"cmd": "show", "url": link}):
+        return 0  # already running: just open the window (and the link)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setDesktopFileName(APP)
@@ -605,8 +662,8 @@ def tray_main():
     tray = Tray(app)
     on_signals(app, tray.quit_app)
     # The window always loads in the background right away, so opening it later is instant.
-    if "--hidden" not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable():
-        QTimer.singleShot(0, tray.open_web)
+    if link or "--hidden" not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable():
+        QTimer.singleShot(0, lambda: tray.open_web(link))
     else:
         QTimer.singleShot(0, tray.start_web)
     return app.exec()
@@ -629,13 +686,20 @@ def web_main():
         def acceptNavigationRequest(self, url, nav_type, is_main_frame):
             if not is_main_frame or url.host() == ALLOWED_HOST or url.scheme() in ("blob", "data", "about"):
                 return True
-            if url.scheme() in ("http", "https", "mailto"):
-                QDesktopServices.openUrl(url)
+            self.open_link(url)
             return False
+
+        def open_link(self, url):
+            # WhatsApp links (group invites, wa.me...) stay in Zapp; the rest go to the system browser.
+            target = whatsapp_url(url.toString())
+            if target:
+                QTimer.singleShot(0, lambda: self.load(QUrl(target)))
+            elif url.scheme() in ("http", "https", "mailto"):
+                QDesktopServices.openUrl(url)
 
         def createWindow(self, _type):
             tmp = QWebEnginePage(self.profile(), self)
-            tmp.urlChanged.connect(lambda u: (QDesktopServices.openUrl(u), tmp.deleteLater()))
+            tmp.urlChanged.connect(lambda u: (self.open_link(u), tmp.deleteLater()))
             return tmp
 
     class LockScreen(QWidget):
@@ -711,7 +775,9 @@ def web_main():
                               (W.LocalContentCanAccessRemoteUrls, False),
                               (W.LocalContentCanAccessFileUrls, False),
                               (W.AllowRunningInsecureContent, False),
-                              (W.PlaybackRequiresUserGesture, True)):
+                              (W.PlaybackRequiresUserGesture, True),
+                              # Pasting photos and files: WhatsApp reads them via the Clipboard API.
+                              (W.JavascriptCanAccessClipboard, True), (W.JavascriptCanPaste, True)):
                 s.setAttribute(attr, val)
 
             self.page = Page(profile, self)
@@ -743,10 +809,16 @@ def web_main():
             cmd = msg.get("cmd")
             if cmd == "show":
                 self.show_window()
+                self.open_url(msg.get("url"))
             elif cmd == "hide":
                 self.close()
             elif cmd == "quit":
                 self.quit_web()
+
+        def open_url(self, url):
+            url = QUrl(url) if isinstance(url, str) else QUrl()
+            if url.scheme() == "https" and url.host() == ALLOWED_HOST:
+                self.view.setUrl(url)
 
         def relock(self):
             CONF.update(load_conf())  # pick up a new password if it changed in settings
@@ -816,13 +888,15 @@ def web_main():
         def on_permission(self, perm):
             P = QWebEnginePermission.PermissionType
             ok = perm.origin().host() == ALLOWED_HOST and perm.permissionType() in (
-                P.Notifications, P.MediaAudioCapture, P.MediaVideoCapture, P.MediaAudioVideoCapture)
+                P.Notifications, P.MediaAudioCapture, P.MediaVideoCapture, P.MediaAudioVideoCapture,
+                P.ClipboardReadWrite)
             perm.grant() if ok else perm.deny()
 
         def on_feature_permission(self, origin, feature):
             F = QWebEnginePage.Feature
             ok = origin.host() == ALLOWED_HOST and feature in (
-                F.Notifications, F.MediaAudioCapture, F.MediaVideoCapture, F.MediaAudioVideoCapture)
+                F.Notifications, F.MediaAudioCapture, F.MediaVideoCapture, F.MediaAudioVideoCapture,
+                getattr(F, "ClipboardReadWrite", None))
             policy = (QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if ok
                       else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
             self.page.setFeaturePermission(origin, feature, policy)

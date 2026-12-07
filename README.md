@@ -15,6 +15,9 @@ with the window closed, using almost no CPU.
 - **Voice and video calls** straight from the window (microphone and camera).
 - **Optional password:** locks the window and hides notification content.
 - **Dark or light theme.**
+- **Paste photos and files** straight into the message box (Ctrl+V).
+- **WhatsApp links** (group invites, `wa.me`, "Chat on WhatsApp" buttons) open in Zapp: the
+  installer registers it for `whatsapp://` links if no other app handles them.
 - **External links** open in your default browser. **Downloads** ask where to save (starting in `~/Downloads`).
 - **Update button** in Settings: gets the latest version from GitHub and reinstalls itself.
 

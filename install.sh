@@ -91,10 +91,11 @@ Type=Application
 Name=Zapp
 GenericName=WhatsApp
 Comment=Lightweight WhatsApp with a system tray icon
-Exec=$BINDIR/zapp
+Exec=$BINDIR/zapp %u
 Icon=zapp
 Terminal=false
 Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/whatsapp;
 StartupWMClass=zapp
 DESK
 
@@ -105,6 +106,10 @@ if [ "${1:-}" = "--autostart" ]; then
 fi
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$DESKDIR" 2>/dev/null || true
+# WhatsApp links (group invites, "chat with" buttons) open in Zapp, unless another app already handles them.
+if command -v xdg-mime >/dev/null && [ -z "$(xdg-mime query default x-scheme-handler/whatsapp 2>/dev/null)" ]; then
+    xdg-mime default zapp.desktop x-scheme-handler/whatsapp 2>/dev/null || true
+fi
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
 echo "==> Done! Open 'Zapp' from the app menu or run: zapp"
