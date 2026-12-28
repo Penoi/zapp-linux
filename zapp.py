@@ -198,8 +198,8 @@ if WEB_MODE:
         " --enable-blink-features=RTCRtpScriptTransform"
     ).strip()
 
-from PyQt6.QtCore import QObject, QProcess, QSocketNotifier, Qt, QTimer, QUrl  # noqa: E402
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPalette, QPixmap  # noqa: E402
+from PyQt6.QtCore import QEvent, QMimeData, QObject, QProcess, QSocketNotifier, Qt, QTimer, QUrl  # noqa: E402
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPalette, QPixmap  # noqa: E402
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -680,6 +680,44 @@ def web_main():
     except ImportError:
         QWebEnginePermission = None
 
+    class PasteFix(QObject):
+        """Images copied in a browser ("Copy image") also carry the image's web address as
+        text/uri-list, and QtWebEngine then hands the page only that address, so WhatsApp gets no
+        file. Right before Ctrl+V / Shift+Insert, drop those addresses when there is an image."""
+
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Type.KeyPress and (
+                    ev.matches(QKeySequence.StandardKey.Paste)
+                    or (ev.key() == Qt.Key.Key_Insert
+                        and ev.modifiers() == Qt.KeyboardModifier.ShiftModifier)):
+                self.fix_clipboard()
+            return False
+
+        @staticmethod
+        def fix_clipboard():
+            clip = QApplication.clipboard()
+            md = clip.mimeData()
+            if md is None or not md.hasUrls() or not (
+                    md.hasImage() or any(f.startswith("image/") for f in md.formats())):
+                return
+            if all(u.isLocalFile() for u in md.urls()):
+                return  # files copied in a file manager: keep them
+            fixed = QMimeData()
+            for fmt in md.formats():
+                # "/" skips X11 TARGETS, TIMESTAMP; the image is set below in Qt's own format.
+                if "/" in fmt and fmt not in ("text/uri-list", "application/x-qt-image"):
+                    fixed.setData(fmt, md.data(fmt))
+            img = md.imageData()  # QtWebEngine only takes the image from Qt's own image format
+            if not isinstance(img, QImage):
+                img = QImage()
+                for fmt in md.formats():
+                    if fmt.startswith("image/") and img.loadFromData(md.data(fmt)):
+                        break
+            if img.isNull():
+                return
+            fixed.setImageData(img)
+            clip.setMimeData(fixed)
+
     class Page(QWebEnginePage):
         """Only navigate inside WhatsApp; external links open in the system browser."""
 
@@ -909,6 +947,8 @@ def web_main():
     app.setQuitOnLastWindowClosed(False)  # hide != quit; quit_web() decides
     app.setWindowIcon(QIcon(str(ICON_FILE)) if ICON_FILE.exists() else QIcon.fromTheme("whatsapp"))
     apply_theme(app, CONF["theme"])
+    paste_fix = PasteFix(app)
+    app.installEventFilter(paste_fix)
     win = Window(app)
     on_signals(app, win.quit_web)
     # If the tray dies without notice, the window does not become an orphan.
